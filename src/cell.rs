@@ -5,6 +5,7 @@ const CONTENT_BYTES: usize = 22;
 
 const IS_WIDE: u8 = 0b1000_0000;
 const IS_WIDE_CONTINUATION: u8 = 0b0100_0000;
+const IS_STALE: u8 = 0b0010_0000;
 const LEN_BITS: u8 = 0b0001_1111;
 
 /// Represents a single terminal cell.
@@ -128,6 +129,21 @@ impl Cell {
         self.len & IS_WIDE_CONTINUATION != 0
     }
 
+    /// Returns whether the cell holds content that was hidden by a column
+    /// shrink and re-exposed by a later widen without being rewritten since.
+    #[must_use]
+    pub fn is_stale(&self) -> bool {
+        self.len & IS_STALE != 0
+    }
+
+    pub(crate) fn set_stale(&mut self, stale: bool) {
+        if stale {
+            self.len |= IS_STALE;
+        } else {
+            self.len &= !IS_STALE;
+        }
+    }
+
     fn set_wide(&mut self, wide: bool) {
         if wide {
             self.len |= IS_WIDE;
@@ -193,5 +209,75 @@ impl Cell {
     #[must_use]
     pub fn inverse(&self) -> bool {
         self.attrs.inverse()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::ToString as _;
+
+    #[test]
+    fn stale_flag_lifecycle() {
+        let attrs = crate::attrs::Attrs::default();
+        let mut cell = Cell::new();
+        cell.set('x', attrs);
+        assert!(!cell.is_stale());
+
+        cell.set_stale(true);
+        assert!(cell.is_stale());
+        assert_eq!(cell.contents(), "x");
+        assert!(!cell.is_wide());
+
+        // rewriting clears the flag
+        cell.set('y', attrs);
+        assert!(!cell.is_stale());
+        assert_eq!(cell.contents(), "y");
+
+        // erasing clears the flag
+        cell.set_stale(true);
+        cell.clear(attrs);
+        assert!(!cell.is_stale());
+        assert!(!cell.has_contents());
+    }
+
+    #[test]
+    fn append_preserves_stale_and_wide_flags() {
+        let attrs = crate::attrs::Attrs::default();
+        let mut cell = Cell::new();
+        cell.set('中', attrs);
+        cell.set_stale(true);
+        cell.append('\u{301}');
+        assert!(cell.is_stale());
+        assert!(cell.is_wide());
+        assert!(cell.contents().starts_with('中'));
+    }
+
+    #[test]
+    fn stale_participates_in_equality() {
+        let attrs = crate::attrs::Attrs::default();
+        let mut a = Cell::new();
+        a.set('x', attrs);
+        let mut b = a.clone();
+        assert_eq!(a, b);
+        b.set_stale(true);
+        assert_ne!(a, b);
+        assert_ne!(a, Cell::DEFAULT);
+        a.set_stale(true);
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn stale_flag_does_not_disturb_length_or_wide_bits() {
+        let attrs = crate::attrs::Attrs::default();
+        let mut cell = Cell::new();
+        cell.set_contents("中a\u{301}", attrs);
+        let contents = cell.contents().to_string();
+        cell.set_stale(true);
+        assert_eq!(cell.contents(), contents);
+        assert!(cell.is_wide());
+        cell.set_stale(false);
+        assert_eq!(cell.contents(), contents);
+        assert!(cell.is_wide());
     }
 }

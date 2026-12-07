@@ -413,6 +413,7 @@ impl Screen {
                 &mut contents,
                 start,
                 width,
+                self.grid.size().cols(),
                 i,
                 wrapping,
                 None,
@@ -485,6 +486,7 @@ impl Screen {
                     prev_row,
                     start,
                     width,
+                    self.grid.size().cols(),
                     i,
                     false,
                     false,
@@ -1036,9 +1038,12 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         callbacks: &'cb mut CB,
     ) -> impl FnMut(&crate::row::Row) + 'cb {
         let is_alternate = screen.mode(MODE_ALTERNATE_SCREEN);
+        let width = screen.size().1.get();
         move |row| {
-            callbacks
-                .on_scroll(crate::capture::RowContents(row), is_alternate);
+            callbacks.on_scroll(
+                crate::capture::RowContents(row, width),
+                is_alternate,
+            );
         }
     }
 
@@ -1055,12 +1060,18 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         self.screen
             .grid
             .set_size(crate::grid::Size { rows, cols }, |row| {
-                callbacks.on_scroll(crate::capture::RowContents(row), false);
+                callbacks.on_scroll(
+                    crate::capture::RowContents(row, cols.get()),
+                    false,
+                );
             });
         self.screen.alternate_grid.set_size(
             crate::grid::Size { rows, cols },
             |row| {
-                callbacks.on_scroll(crate::capture::RowContents(row), true);
+                callbacks.on_scroll(
+                    crate::capture::RowContents(row, cols.get()),
+                    true,
+                );
             },
         );
     }

@@ -138,8 +138,38 @@ impl Grid {
             // The last row is maintained to always be a valid row
             row.wrap(false);
         }
+        let cols_changed = size.cols() != self.size.cols();
+        if cols_changed {
+            // Scrollback rows keep their physical width, but their wrap flags
+            // were set at the old width; clear them so rows pulled back later
+            // don't claim continuations that no longer line up.
+            if let Some(scrollback) = &mut self.scrollback {
+                for row in &mut scrollback.rows {
+                    row.wrap(false);
+                }
+            }
+        }
         for row in &mut self.rows {
-            row.resize(size.cols(), crate::Cell::new());
+            // Rows pulled back from scrollback may be shorter than the new
+            // width (trimmed trailing blanks); pad them either way.
+            row.grow(size.cols(), crate::Cell::new());
+            // A wide pair straddling the logical end cannot render within
+            // the width; clear it as truncation used to. Runs even when the
+            // width is unchanged, for rows just pulled from scrollback.
+            row.clear_boundary_wide(usize::from(size.cols()));
+            if cols_changed {
+                // Width changes clear wrapping: rows are not reflowed, and a
+                // retained wide row would otherwise keep a wrap flag set at
+                // the old width.
+                row.wrap(false);
+                if size.cols() < self.size.cols() {
+                    // Keep the hidden tail instead of truncating: mark it
+                    // stale so a later widen can show it as not-current
+                    // content. Scrollback rows are immutable history and are
+                    // never marked.
+                    row.mark_stale_from(size.cols());
+                }
+            }
         }
 
         // Maintain the cursor position relative to the bottom-left corner of
@@ -316,6 +346,7 @@ impl Grid {
                 contents,
                 0,
                 self.size.cols(),
+                self.size.cols(),
                 i,
                 wrapping,
                 Some(prev_pos),
@@ -344,21 +375,24 @@ impl Grid {
             rows: impl Iterator<Item = &'a crate::row::Row>,
             writer: &mut impl alloc::fmt::Write,
             state: &mut crate::capture::BasicFormattedCaptureState,
+            width: u16,
         ) -> alloc::fmt::Result {
-            rows.map(crate::capture::RowContents)
+            rows.map(|row| crate::capture::RowContents(row, width))
                 .try_for_each(|row| row.write_formatted_basic(writer, state))
         }
+        let width = self.size.cols();
         match range {
             crate::capture::BasicFormattedCaptureRange::Full(state) => {
                 if let Some(scrollback) = &self.scrollback {
-                    write(scrollback.rows.iter(), writer, state)?;
+                    write(scrollback.rows.iter(), writer, state, width)?;
                 }
-                write(self.rows.iter(), writer, state)
+                write(self.rows.iter(), writer, state, width)
             }
             crate::capture::BasicFormattedCaptureRange::Visible => write(
                 self.visible_rows(),
                 writer,
                 &mut crate::capture::BasicFormattedCaptureState::new(),
+                width,
             ),
         }
     }
@@ -382,6 +416,7 @@ impl Grid {
                 contents,
                 prev_row,
                 0,
+                self.size.cols(),
                 self.size.cols(),
                 i,
                 wrapping,
@@ -609,7 +644,7 @@ impl Grid {
         let pos = self.pos;
         let row = self.current_row_mut();
         for col in pos.col..size.cols() {
-            row.erase(col, attrs);
+            row.erase(col, attrs, size.cols());
         }
     }
 
@@ -618,21 +653,25 @@ impl Grid {
         let pos = self.pos;
         let row = self.current_row_mut();
         for col in 0..=pos.col.min(size.cols() - 1) {
-            row.erase(col, attrs);
+            row.erase(col, attrs, size.cols());
         }
     }
 
     pub fn insert_cells(&mut self, count: u16) {
+        let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
-        row.insert(pos.col, count);
+        row.insert(pos.col, count, size.cols());
     }
 
     pub fn delete_cells(&mut self, count: u16) {
         let size = self.size;
         let pos = self.pos;
         let row = self.current_row_mut();
-        row.remove(pos.col..pos.col.saturating_add(count).min(size.cols()));
+        row.remove(
+            pos.col..pos.col.saturating_add(count).min(size.cols()),
+            size.cols(),
+        );
     }
 
     pub fn erase_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
@@ -641,7 +680,7 @@ impl Grid {
         let row = self.current_row_mut();
         for col in pos.col..((pos.col.saturating_add(count)).min(size.cols()))
         {
-            row.erase(col, attrs);
+            row.erase(col, attrs, size.cols());
         }
     }
 
@@ -941,4 +980,179 @@ impl Size {
 pub struct Pos {
     pub row: u16,
     pub col: u16,
+}
+
+#[cfg(test)]
+mod tests {
+    fn parser(rows: u16, cols: u16, scrollback: usize) -> crate::Parser {
+        crate::Parser::new(
+            core::num::NonZeroU16::new(rows).unwrap(),
+            core::num::NonZeroU16::new(cols).unwrap(),
+            scrollback,
+        )
+    }
+
+    fn resize(p: &mut crate::Parser, rows: u16, cols: u16) {
+        p.screen_mut().set_size(
+            core::num::NonZeroU16::new(rows).unwrap(),
+            core::num::NonZeroU16::new(cols).unwrap(),
+        );
+    }
+
+    #[test]
+    fn shrink_keeps_tail_and_restore_shows_it_stale() {
+        let mut p = parser(24, 120, 100);
+        p.process(&"x".repeat(100).into_bytes());
+
+        resize(&mut p, 24, 60);
+        // hidden tail is retained and marked, but not exported
+        let cell = p.screen().cell(0, 80).unwrap();
+        assert_eq!(cell.contents(), "x");
+        assert!(cell.is_stale());
+        assert_eq!(p.screen().contents().lines().next().unwrap().len(), 60);
+
+        resize(&mut p, 24, 120);
+        let cell = p.screen().cell(0, 80).unwrap();
+        assert_eq!(cell.contents(), "x");
+        assert!(cell.is_stale());
+        assert_eq!(p.screen().contents().lines().next().unwrap().len(), 100);
+    }
+
+    #[test]
+    fn rewrite_after_restore_clears_stale() {
+        let mut p = parser(24, 120, 100);
+        p.process(&"x".repeat(100).into_bytes());
+        resize(&mut p, 24, 60);
+        resize(&mut p, 24, 120);
+
+        p.process(b"\x1b[1;81Hy");
+        let rewritten = p.screen().cell(0, 80).unwrap();
+        assert_eq!(rewritten.contents(), "y");
+        assert!(!rewritten.is_stale());
+        let untouched = p.screen().cell(0, 81).unwrap();
+        assert_eq!(untouched.contents(), "x");
+        assert!(untouched.is_stale());
+    }
+
+    #[test]
+    fn write_between_shrink_restore_cycles() {
+        let mut p = parser(24, 120, 100);
+        p.process(&"x".repeat(100).into_bytes());
+        resize(&mut p, 24, 60);
+        resize(&mut p, 24, 120);
+
+        // rewrite columns 60-79 while visible
+        p.process(b"\x1b[1;61H");
+        p.process(&"y".repeat(20).into_bytes());
+
+        resize(&mut p, 24, 80);
+        resize(&mut p, 24, 120);
+
+        for col in 60..80 {
+            let cell = p.screen().cell(0, col).unwrap();
+            assert_eq!(cell.contents(), "y");
+            assert!(
+                !cell.is_stale(),
+                "col {col} was rewritten while visible"
+            );
+        }
+        for col in 80..100 {
+            let cell = p.screen().cell(0, col).unwrap();
+            assert_eq!(cell.contents(), "x");
+            assert!(cell.is_stale(), "col {col} stayed hidden");
+        }
+    }
+
+    #[test]
+    fn old_scrollback_rows_are_not_marked() {
+        let mut p = parser(5, 120, 100);
+        for _ in 0..10 {
+            p.process(&"x".repeat(100).into_bytes());
+            p.process(b"\r\n");
+        }
+        assert!(p.screen().scrollback_len() > 0);
+
+        resize(&mut p, 5, 60);
+        resize(&mut p, 5, 120);
+
+        p.screen_mut().set_scrollback(usize::MAX);
+        let cell = p.screen().cell(0, 80).unwrap();
+        assert_eq!(cell.contents(), "x");
+        assert!(
+            !cell.is_stale(),
+            "history predating the shrink stays normal"
+        );
+    }
+
+    #[test]
+    fn blank_tail_cells_are_not_marked() {
+        let mut p = parser(24, 120, 100);
+        p.process(b"abcde");
+        resize(&mut p, 24, 60);
+        resize(&mut p, 24, 120);
+
+        let cell = p.screen().cell(0, 80).unwrap();
+        assert!(!cell.has_contents());
+        assert!(!cell.is_stale());
+    }
+
+    #[test]
+    fn ich_dch_el_while_narrow_keep_hidden_tail() {
+        let mut p = parser(24, 120, 100);
+        p.process(&"x".repeat(100).into_bytes());
+        resize(&mut p, 24, 60);
+
+        // ICH 5 at column 10: shifts visible cells only
+        p.process(b"\x1b[1;11H\x1b[5@");
+        // DCH 3 at column 10
+        p.process(b"\x1b[3P");
+        // EL forward from column 20
+        p.process(b"\x1b[1;21H\x1b[K");
+
+        resize(&mut p, 24, 120);
+        // hidden tail untouched by any of the edits
+        for col in 60..100 {
+            let cell = p.screen().cell(0, col).unwrap();
+            assert_eq!(cell.contents(), "x", "col {col}");
+            assert!(cell.is_stale(), "col {col}");
+        }
+        // visible edits landed: ICH+DCH net +2 blanks at 10, EL cleared 20+
+        assert_eq!(p.screen().cell(0, 9).unwrap().contents(), "x");
+        assert!(!p.screen().cell(0, 10).unwrap().has_contents());
+        assert!(!p.screen().cell(0, 11).unwrap().has_contents());
+        assert_eq!(p.screen().cell(0, 12).unwrap().contents(), "x");
+        assert!(!p.screen().cell(0, 20).unwrap().has_contents());
+        assert!(!p.screen().cell(0, 59).unwrap().has_contents());
+    }
+
+    #[test]
+    fn stale_tail_survives_scroll_into_history_and_pull_back() {
+        let mut p = parser(2, 10, 10);
+        p.process(b"aaaaaaaaaa\r\n");
+        resize(&mut p, 2, 5);
+
+        // Push the stale-tailed row into scrollback while narrow.
+        p.process(b"bbbbb\r\n");
+        p.screen_mut().set_scrollback(1);
+        let cell = p.screen().cell(0, 5).unwrap();
+        assert_eq!(cell.contents(), "a");
+        assert!(cell.is_stale());
+        p.screen_mut().set_scrollback(0);
+
+        // Growing the height pulls it back; the marks survive.
+        resize(&mut p, 3, 5);
+        let cell = p.screen().cell(0, 5).unwrap();
+        assert_eq!(cell.contents(), "a");
+        assert!(cell.is_stale());
+
+        // Restoring the width exposes the retained tail, still stale.
+        resize(&mut p, 3, 10);
+        assert_eq!(
+            p.screen().contents().lines().next().unwrap(),
+            "aaaaaaaaaa"
+        );
+        assert!(p.screen().cell(0, 9).unwrap().is_stale());
+        // trim() on push removed trailing blanks without touching the tail
+        assert!(p.screen().cell(0, 10).is_none());
+    }
 }

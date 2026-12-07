@@ -15,14 +15,6 @@ impl Row {
         }
     }
 
-    fn cols(&self) -> u16 {
-        self.cells
-            .len()
-            .try_into()
-            // we limit the number of cols to a u16 (see Size)
-            .unwrap()
-    }
-
     pub fn clear(&mut self, attrs: crate::attrs::Attrs) {
         for cell in &mut self.cells {
             cell.clear(attrs);
@@ -49,14 +41,17 @@ impl Row {
 
     /// Inserts empty cells without changing the size of the row.
     ///
-    /// Cells at the end are dropped.
-    pub fn insert(&mut self, i: u16, count: u16) {
-        let count = usize::from(count).min(self.cells.len() - usize::from(i));
+    /// The shift is confined to the logical width `cols`; cells pushed past
+    /// it are dropped and the hidden tail beyond it stays frozen.
+    pub fn insert(&mut self, i: u16, count: u16, cols: u16) {
+        let end = usize::from(cols).min(self.cells.len());
+        let count =
+            usize::from(count).min(end.saturating_sub(usize::from(i)));
         if count == 0 {
             // Always "truncate", even when `count` is 0. However, because we
             // didn't actually insert any cells, we don't need to follow the
-            // whole truncation procedure in `Self::set_truncated`; we can just
-            // clear the `wrapped` flag.
+            // whole truncation procedure; we can just clear the `wrapped`
+            // flag.
             self.wrapped = false;
             return;
         }
@@ -69,19 +64,21 @@ impl Row {
             is_wc
         });
 
-        let slice = &mut self.cells[usize::from(i)..];
+        let slice = &mut self.cells[usize::from(i)..end];
         slice.rotate_right(count);
         slice[..count].fill(crate::Cell::new());
         if is_wide_continuation {
             self.get_mut(i).unwrap().set_wide_continuation(true);
         }
-        self.set_truncated();
+        self.wrapped = false;
+        self.clear_boundary_wide(end);
     }
 
     /// Removes cells without changing the size of the row.
     ///
-    /// Empty cells are added to the end.
-    pub fn remove(&mut self, range: core::ops::Range<u16>) {
+    /// Empty cells are added at the logical end; the hidden tail beyond
+    /// `cols` stays frozen.
+    pub fn remove(&mut self, range: core::ops::Range<u16>, cols: u16) {
         self.wrapped = false;
         if range.start >= range.end {
             return;
@@ -93,21 +90,37 @@ impl Row {
             self.clear_wide(last);
         }
 
-        let count = usize::from(range.end - range.start);
-        let slice = &mut self.cells[usize::from(range.start)..];
+        let end = usize::from(cols).min(self.cells.len());
+        let count = usize::from(range.end - range.start)
+            .min(end.saturating_sub(usize::from(range.start)));
+        let slice = &mut self.cells[usize::from(range.start)..end];
         slice[..count].fill(crate::Cell::new());
         slice.rotate_left(count);
+        self.clear_boundary_wide(end);
     }
 
-    pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
+    /// Clears a wide lead orphaned at the logical end and a hidden
+    /// continuation cell that lost its lead at the boundary.
+    pub(crate) fn clear_boundary_wide(&mut self, end: usize) {
+        if end > 0 && self.cells[end - 1].is_wide() {
+            let attrs = *self.cells[end - 1].attrs();
+            self.cells[end - 1].clear(attrs);
+        }
+        if end < self.cells.len() && self.cells[end].is_wide_continuation() {
+            let attrs = *self.cells[end].attrs();
+            self.cells[end].clear(attrs);
+        }
+    }
+
+    pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs, cols: u16) {
         let wide = self.cells[usize::from(i)].is_wide();
         self.clear_wide(i);
         self.cells[usize::from(i)].clear(attrs);
         // `wide` is captured pre-erase on purpose: a 2-wide char occupies the
-        // logical last column at cols() - 2. saturating_sub guards the
+        // logical last column at cols - 2. saturating_sub guards the
         // degenerate case of an orphaned wide cell in a one-column row, where
-        // cols() - 2 would underflow.
-        if i == self.cols().saturating_sub(if wide { 2 } else { 1 }) {
+        // cols - 2 would underflow.
+        if i == cols.saturating_sub(if wide { 2 } else { 1 }) {
             self.wrapped = false;
         }
     }
@@ -165,6 +178,18 @@ impl Row {
 
     pub fn wrap(&mut self, wrap: bool) {
         self.wrapped = wrap;
+    }
+
+    /// Marks non-default cells at or beyond `col` stale, without dropping
+    /// them. Used when a column shrink hides the tail of an active-screen
+    /// row; the marks stay frozen while hidden and surface on a later widen.
+    pub(crate) fn mark_stale_from(&mut self, col: u16) {
+        let idx = usize::from(col);
+        for cell in self.cells.iter_mut().skip(idx) {
+            if *cell != crate::cell::Cell::DEFAULT {
+                cell.set_stale(true);
+            }
+        }
     }
 
     pub fn wrapped(&self) -> bool {
@@ -238,6 +263,7 @@ impl Row {
         contents: &mut String,
         start: u16,
         width: u16,
+        cols: u16,
         row: u16,
         wrapping: bool,
         prev_pos: Option<crate::grid::Pos>,
@@ -249,7 +275,7 @@ impl Row {
             if wrapping {
                 crate::grid::Pos {
                     row: row - 1,
-                    col: self.cols(),
+                    col: cols,
                 }
             } else {
                 crate::grid::Pos { row, col: start }
@@ -292,7 +318,7 @@ impl Row {
                     let new_pos = crate::grid::Pos { row, col: prev_col };
                     if wrapping
                         && prev_pos.row + 1 == new_pos.row
-                        && prev_pos.col >= self.cols()
+                        && prev_pos.col >= cols
                     {
                         if new_pos.col > 0 {
                             contents.push_str(
@@ -323,8 +349,7 @@ impl Row {
                     if pos != prev_pos {
                         if !wrapping
                             || prev_pos.row + 1 != pos.row
-                            || prev_pos.col
-                                < self.cols() - u16::from(cell.is_wide())
+                            || prev_pos.col < cols - u16::from(cell.is_wide())
                             || pos.col != 0
                         {
                             crate::term::MoveFromTo::new(prev_pos, pos)
@@ -350,7 +375,7 @@ impl Row {
             let new_pos = crate::grid::Pos { row, col: prev_col };
             if wrapping
                 && prev_pos.row + 1 == new_pos.row
-                && prev_pos.col >= self.cols()
+                && prev_pos.col >= cols
             {
                 if new_pos.col > 0 {
                     contents.push_str(&" ".repeat(usize::from(new_pos.col)));
@@ -377,11 +402,12 @@ impl Row {
         &self,
         writer: &mut impl alloc::fmt::Write,
         current_attrs: &mut crate::attrs::Attrs,
+        width: u16,
     ) -> alloc::fmt::Result {
         let mut prev_was_wide = false;
         let mut num_empty = 0;
 
-        for cell in self.cells() {
+        for cell in self.cells().take(usize::from(width)) {
             if core::mem::take(&mut prev_was_wide) {
                 continue;
             }
@@ -417,6 +443,7 @@ impl Row {
         prev: &Self,
         start: u16,
         width: u16,
+        cols: u16,
         row: u16,
         wrapping: bool,
         prev_wrapping: bool,
@@ -431,8 +458,7 @@ impl Row {
             && !prev_wrapping
             && first_cell == prev_first_cell
             && prev_pos.row + 1 == row
-            && prev_pos.col
-                >= self.cols() - u16::from(prev_first_cell.is_wide())
+            && prev_pos.col >= cols - u16::from(prev_first_cell.is_wide())
         {
             let first_cell_attrs = first_cell.attrs();
             if &prev_attrs != first_cell_attrs {
@@ -481,7 +507,7 @@ impl Row {
                     let new_pos = crate::grid::Pos { row, col: prev_col };
                     if wrapping
                         && prev_pos.row + 1 == new_pos.row
-                        && prev_pos.col >= self.cols()
+                        && prev_pos.col >= cols
                     {
                         if new_pos.col > 0 {
                             contents.push_str(
@@ -512,8 +538,7 @@ impl Row {
                     if pos != prev_pos {
                         if !wrapping
                             || prev_pos.row + 1 != pos.row
-                            || prev_pos.col
-                                < self.cols() - u16::from(cell.is_wide())
+                            || prev_pos.col < cols - u16::from(cell.is_wide())
                             || pos.col != 0
                         {
                             crate::term::MoveFromTo::new(prev_pos, pos)
@@ -538,7 +563,7 @@ impl Row {
             let new_pos = crate::grid::Pos { row, col: prev_col };
             if wrapping
                 && prev_pos.row + 1 == new_pos.row
-                && prev_pos.col >= self.cols()
+                && prev_pos.col >= cols
             {
                 if new_pos.col > 0 {
                     contents.push_str(&" ".repeat(usize::from(new_pos.col)));
@@ -565,19 +590,12 @@ impl Row {
         // drawing the next line can just start writing and be wrapped.
         if (!self.wrapped && prev.wrapped) || (!prev.wrapped && self.wrapped)
         {
-            let end_pos = if self.cells[usize::from(self.cols() - 1)]
-                .is_wide_continuation()
-            {
-                crate::grid::Pos {
-                    row,
-                    col: self.cols() - 2,
-                }
-            } else {
-                crate::grid::Pos {
-                    row,
-                    col: self.cols() - 1,
-                }
-            };
+            let end_pos =
+                if self.cells[usize::from(cols - 1)].is_wide_continuation() {
+                    crate::grid::Pos { row, col: cols - 2 }
+                } else {
+                    crate::grid::Pos { row, col: cols - 1 }
+                };
             crate::term::MoveFromTo::new(prev_pos, end_pos)
                 .write_buf(contents);
             prev_pos = end_pos;
@@ -618,10 +636,77 @@ mod tests {
         row.get_mut(0).unwrap().set('中', attrs);
         assert!(row.get(0).unwrap().is_wide());
 
-        row.erase(0, attrs);
+        row.erase(0, attrs, 1);
 
         let cell = row.get(0).unwrap();
         assert!(!cell.is_wide(), "erased cell must no longer be wide");
         assert!(!cell.has_contents(), "erased cell must be empty");
+    }
+
+    fn filled_row(len: u16) -> Row {
+        let attrs = crate::attrs::Attrs::default();
+        let mut row = Row::new(len);
+        for col in 0..len {
+            row.get_mut(col).unwrap().set('x', attrs);
+        }
+        row
+    }
+
+    #[test]
+    fn erase_at_logical_last_column_clears_wrapped_on_wide_row() {
+        let attrs = crate::attrs::Attrs::default();
+        let mut row = filled_row(10);
+        row.wrap(true);
+
+        row.erase(4, attrs, 5);
+
+        assert!(!row.wrapped());
+        // The hidden tail beyond the logical width is untouched.
+        for col in 5..10 {
+            assert_eq!(row.get(col).unwrap().contents(), "x");
+        }
+    }
+
+    #[test]
+    fn erase_before_logical_last_column_keeps_wrapped() {
+        let attrs = crate::attrs::Attrs::default();
+        let mut row = filled_row(10);
+        row.wrap(true);
+
+        row.erase(2, attrs, 5);
+
+        assert!(row.wrapped());
+    }
+
+    #[test]
+    fn formatted_output_clips_to_logical_width_on_wide_row() {
+        let mut row = filled_row(10);
+        for (col, c) in "abcdefghij".chars().enumerate() {
+            row.get_mut(col.try_into().unwrap())
+                .unwrap()
+                .set(c, crate::attrs::Attrs::default());
+        }
+
+        let mut formatted = String::new();
+        row.write_contents_formatted(
+            &mut formatted,
+            0,
+            5,
+            5,
+            0,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(formatted, "abcde");
+
+        let mut basic = String::new();
+        row.write_contents_formatted_basic(
+            &mut basic,
+            &mut crate::attrs::Attrs::default(),
+            5,
+        )
+        .unwrap();
+        assert_eq!(basic, "abcde");
     }
 }
