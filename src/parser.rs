@@ -86,10 +86,11 @@ impl<CB: crate::Callbacks> Parser<CB> {
     ///   short, blank rows are added to the bottom of the screen until the
     ///   desired height is reached.
     ///
-    /// When the screen width is changed, each row is naively truncated or
-    /// extended with blank cells as necessary. This does not match the
-    /// behavior of most terminals and may be changed in a future
-    /// SemVer-incompatible version.
+    /// When the screen width is decreased, rows keep their cells: content
+    /// beyond the new width is hidden and marked stale, and becomes visible
+    /// again (still marked stale) if the width is later restored. When the
+    /// screen width is increased, rows are extended with blank cells as
+    /// necessary. No reflow (re-wrapping) is performed.
     ///
     /// [^1]: The parser tracks how many rows of scrollback there *would* be if
     /// the scrollback capacity were unbounded. For the purposes of determining

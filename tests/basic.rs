@@ -225,10 +225,10 @@ fn set_size_resets_the_scroll_region_and_scrollback_offset() {
     assert_eq!(parser.screen().scrollback(), 0);
 }
 
-/// Rows in the scrollback keep their old width until they're pulled back onto
-/// the screen, at which point they're resized like any other row.
+/// Rows in the scrollback keep their old width, and pulling them back onto
+/// the screen no longer truncates them: hidden tails are retained.
 #[test]
-fn set_size_resizes_scrollback_rows_when_they_come_back_onto_the_screen() {
+fn set_size_keeps_row_tails_when_scrollback_comes_back_onto_the_screen() {
     let mut parser = helpers::new(2, 10, 10);
     parser.process(b"aaaaaaaaaa\r\nbbbbbbbbbb\r\ncccccccccc");
     helpers::set_size(parser.screen_mut(), 2, 5);
@@ -241,12 +241,26 @@ fn set_size_resizes_scrollback_rows_when_they_come_back_onto_the_screen() {
     assert!(parser.screen().cell(0, 5).is_some());
     parser.screen_mut().set_scrollback(0);
 
-    // Growing the screen pulls it back out of the scrollback, which truncates
-    // it to the width of the screen.
+    // Growing the screen pulls it back out of the scrollback. The hidden
+    // tail survives instead of being truncated.
     helpers::set_size(parser.screen_mut(), 3, 5);
     assert_eq!(parser.screen().contents(), "aaaaa\nbbbbb\nccccc");
     assert!(parser.screen().cell(0, 4).is_some());
-    assert!(parser.screen().cell(0, 5).is_none());
+    let pulled_back = parser.screen().cell(0, 5).unwrap();
+    assert_eq!(pulled_back.contents(), "a");
+    // The pulled-back row was already history at shrink time: not stale.
+    assert!(!pulled_back.is_stale());
+    // The row that was on screen at shrink time carries a stale tail.
+    let on_screen = parser.screen().cell(2, 5).unwrap();
+    assert_eq!(on_screen.contents(), "c");
+    assert!(on_screen.is_stale());
+
+    // Restoring the width exposes the retained tails.
+    helpers::set_size(parser.screen_mut(), 3, 10);
+    assert_eq!(
+        parser.screen().contents(),
+        "aaaaaaaaaa\nbbbbbbbbbb\ncccccccccc"
+    );
 }
 
 /// Changing only the height leaves the `wrapped` flag of each row alone.

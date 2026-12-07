@@ -92,7 +92,14 @@ fn xtwinops() {
     vt.process(
         b"\x1b[H\x1b[8;24;15tbbbbbbbbbbbbbbbbbbbb\x1b[8;24;80tcccccccccccccccccccc",
     );
-    assert_eq!(vt.screen().rows(0, 80).next().unwrap(), "bbbbbbbbbbbbbbb");
+    // The shrink to 15 columns hid the tail of the first row instead of
+    // truncating it; restoring the width exposes it again, marked stale.
+    assert_eq!(
+        vt.screen().rows(0, 80).next().unwrap(),
+        format!("{}{}", "b".repeat(15), "a".repeat(65))
+    );
+    assert!(!vt.screen().cell(0, 0).unwrap().is_stale());
+    assert!(vt.screen().cell(0, 15).unwrap().is_stale());
     assert_eq!(
         vt.screen().rows(0, 80).nth(1).unwrap(),
         "bbbbbcccccccccccccccccccc"

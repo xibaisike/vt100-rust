@@ -51,7 +51,7 @@ impl BasicFormattedCaptureState {
 /// This type is used by [`Callbacks::on_scroll`][on_scroll].
 ///
 /// [on_scroll]: crate::Callbacks::on_scroll
-pub struct RowContents<'a>(pub(crate) &'a crate::row::Row);
+pub struct RowContents<'a>(pub(crate) &'a crate::row::Row, pub(crate) u16);
 
 impl RowContents<'_> {
     /// Writes the contents of the row to the provided buffer, in the same
@@ -69,8 +69,11 @@ impl RowContents<'_> {
         if state.newline_pending {
             writer.write_char('\n')?;
         }
-        self.0
-            .write_contents_formatted_basic(writer, &mut state.attrs)?;
+        self.0.write_contents_formatted_basic(
+            writer,
+            &mut state.attrs,
+            self.1,
+        )?;
         state.newline_pending = !self.0.wrapped();
         Ok(())
     }

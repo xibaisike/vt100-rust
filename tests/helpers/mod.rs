@@ -157,7 +157,21 @@ pub fn compare_screens(
         for col in 0..cols {
             let expected_cell = expected.cell(row, col);
             let got_cell = got.cell(row, col);
-            is!(got_cell, expected_cell);
+            // Compare visual fields only: the stale flag is cell-protocol
+            // metadata that escape-byte replay cannot reproduce.
+            is!(got_cell.is_some(), expected_cell.is_some());
+            if let (Some(g), Some(e)) = (got_cell, expected_cell) {
+                is!(g.contents(), e.contents());
+                is!(g.is_wide(), e.is_wide());
+                is!(g.is_wide_continuation(), e.is_wide_continuation());
+                is!(g.fgcolor(), e.fgcolor());
+                is!(g.bgcolor(), e.bgcolor());
+                is!(g.bold(), e.bold());
+                is!(g.dim(), e.dim());
+                is!(g.italic(), e.italic());
+                is!(g.underline(), e.underline());
+                is!(g.inverse(), e.inverse());
+            }
         }
     }
 
@@ -228,13 +242,13 @@ pub fn screen_is_consistent(screen: &vt100::Screen) -> bool {
     // a wrap is pending.
     ok!(cursor_col <= cols);
     is!(screen.rows(0, cols).count(), usize::from(rows));
-    // Rows on the screen are exactly as wide as the screen. Rows in the
-    // scrollback aren't resized until they're pulled back onto the screen, so
-    // the rows currently scrolled into view are skipped here.
+    // Rows on the screen are at least as wide as the screen: a column shrink
+    // retains the hidden tail instead of truncating. Rows currently scrolled
+    // into view are skipped here.
     let scrolled_back =
         u16::try_from(screen.scrollback()).unwrap_or(u16::MAX);
     for row in scrolled_back.min(rows)..rows {
-        ok!(screen.cell(row, cols).is_none());
+        ok!(screen.cell(row, cols - 1).is_some());
     }
     ok!(screen.cell(rows, 0).is_none());
     true
