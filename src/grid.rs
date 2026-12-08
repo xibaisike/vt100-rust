@@ -604,6 +604,33 @@ impl Grid {
         }
     }
 
+    /// Erases the whole screen, first pushing it into scrollback the way
+    /// xterm does for ED 2. Like xterm, the bottom row is not pushed (it is
+    /// assumed to be the empty line the cursor sits on), and nothing is
+    /// pushed if the rest of the screen has no data.
+    pub fn scroll_and_erase_all<F>(
+        &mut self,
+        attrs: crate::attrs::Attrs,
+        on_row: F,
+    ) where
+        F: FnMut(&crate::row::Row),
+    {
+        let count = self.size.rows() - 1;
+        let has_data =
+            self.drawing_rows().take(usize::from(count)).any(|row| {
+                (0..self.size.cols()).filter_map(|col| row.get(col)).any(
+                    |cell| {
+                        cell.has_contents()
+                            || *cell.attrs() != crate::attrs::Attrs::default()
+                    },
+                )
+            });
+        if has_data {
+            self.scroll_up(count, on_row);
+        }
+        self.erase_all(attrs);
+    }
+
     pub fn erase_all_forward(&mut self, attrs: crate::attrs::Attrs) {
         let pos = self.pos;
         for row in self.drawing_rows_mut().skip(usize::from(pos.row) + 1) {

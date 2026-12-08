@@ -329,6 +329,51 @@ fn erase_scrollback_on_the_alternate_screen() {
     assert_eq!(parser.screen().contents(), "1\n2\n3");
 }
 
+/// `CSI 2 J` pushes the screen into scrollback before erasing, like xterm.
+/// The bottom row is not pushed.
+#[test]
+fn erase_display_csi_2j_pushes_scrollback() {
+    let mut parser = helpers::new(3, 20, 10);
+    parser.process(b"1\r\n2\r\n3\x1b[2J");
+    assert_eq!(parser.screen().contents(), "");
+    assert_eq!(parser.screen().scrollback_len(), 2);
+    parser.screen_mut().set_scrollback(10);
+    assert_eq!(parser.screen().contents(), "1\n2");
+}
+
+#[test]
+fn erase_display_csi_2j_appends_to_scrollback() {
+    let mut parser = helpers::new(3, 20, 10);
+    parser.process(gen_nums(1..=6, "\r\n").as_bytes());
+    parser.process(b"\x1b[2J");
+    assert_eq!(parser.screen().scrollback_len(), 5);
+    parser.screen_mut().set_scrollback(10);
+    assert_eq!(parser.screen().contents(), gen_nums(1..=3, "\n"));
+    parser.screen_mut().set_scrollback(2);
+    assert_eq!(parser.screen().contents(), gen_nums(4..=5, "\n"));
+}
+
+#[test]
+fn erase_display_csi_2j_keeps_the_scrolled_back_viewport() {
+    let mut parser = helpers::new(3, 20, 10);
+    parser.process(gen_nums(1..=6, "\r\n").as_bytes());
+    parser.screen_mut().set_scrollback(3);
+    parser.process(b"\x1b[2J");
+    assert_eq!(parser.screen().scrollback(), 5);
+    assert_eq!(parser.screen().contents(), gen_nums(1..=3, "\n"));
+}
+
+#[test]
+fn erase_display_csi_2j_without_data_doesnt_push() {
+    let mut parser = helpers::new(3, 20, 10);
+    parser.process(b"\x1b[2J");
+    assert_eq!(parser.screen().scrollback_len(), 0);
+
+    // Like xterm, data on the bottom row alone doesn't count.
+    parser.process(b"\x1b[3;1Hx\x1b[2J");
+    assert_eq!(parser.screen().scrollback_len(), 0);
+}
+
 #[cfg(test)]
 fn gen_nums(range: RangeInclusive<u8>, join: &str) -> String {
     range

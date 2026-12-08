@@ -110,6 +110,15 @@ fn rows_scrolled_off_by_an_explicit_scroll_up_are_captured() {
 }
 
 #[test]
+fn rows_erased_by_csi_2j_are_captured() {
+    let mut parser = parser(3, 10);
+    parser.process(b"one\r\ntwo\r\nthree\x1b[2J");
+    // Like xterm, the bottom row isn't pushed into scrollback.
+    assert_eq!(scrolled(&parser), "one\ntwo");
+    assert_eq!(parser.screen().contents(), "");
+}
+
+#[test]
 fn attributes_carry_over_from_scrolled_rows_to_visible_rows() {
     let mut parser = parser(3, 10);
     parser.process(b"\x1b[31mone\r\ntwo\r\nthree\r\nfour");
